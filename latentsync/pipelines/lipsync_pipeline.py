@@ -291,45 +291,20 @@ class LipsyncPipeline(DiffusionPipeline):
 
 
     def restore_video(self, faces, video_frames, boxes, affine_matrices):
-        """
-        Paste each restored face (C,H,W) back into its original full-res frame using the box.
-        Returns np.ndarray [F, H, W, C] with the SAME resolution as the input video.
-        """
+        video_frames = video_frames[: faces.shape[0]]
         out_frames = []
-        if len(video_frames) == 0:
-            return np.empty((0,))
-
-        # Full output size equals original frame size
-        H, W = video_frames[0].shape[:2]
-
-        print(f"Restoring {len(faces)} faces into full-res frames {W}x{H}...")
-        for idx, face in enumerate(faces):
-            # Box coords -> ints and bounded
-            x1, y1, x2, y2 = boxes[idx]
-            x1 = int(round(x1)); y1 = int(round(y1))
-            x2 = int(round(x2)); y2 = int(round(y2))
-            x1 = max(0, min(x1, W - 1))
-            x2 = max(0, min(x2, W))
-            y1 = max(0, min(y1, H - 1))
-            y2 = max(0, min(y2, H))
-            if x2 <= x1 or y2 <= y1:
-                # Degenerate box: just keep original frame
-                out_frames.append(video_frames[idx])
-                continue
-
-            # Resize face to fit the box region (h, w)
-            h, w = (y2 - y1), (x2 - x1)
-            f = torchvision.transforms.functional.resize(face, size=(h, w), antialias=True)
-            f = rearrange(f, "c h w -> h w c")
-            f = (f / 2 + 0.5).clamp(0, 1)
-            f = (f * 255).to(torch.uint8).cpu().numpy()
-
-            # Paste into a copy of the original full-res frame
-            frame = np.array(video_frames[idx]).copy()  # H,W,C, RGB uint8
-            frame[y1:y2, x1:x2] = f
-            out_frames.append(frame)
-
-        return np.stack(out_frames, axis=0)  # [F,H,W,C] uint8
+        print(f"Restoring {len(faces)} faces...")
+        for index, face in enumerate(faces):
+            x1, y1, x2, y2 = boxes[index]
+            height = int(y2 - y1)
+            width = int(x2 - x1)
+            face = torchvision.transforms.functional.resize(face, size=(height, width), antialias=True)
+            face = rearrange(face, "c h w -> h w c")
+            face = (face / 2 + 0.5).clamp(0, 1)
+            face = (face * 255).to(torch.uint8).cpu().numpy()
+            out_frame = self.image_processor.restorer.restore_img(video_frames[index], face, affine_matrices[index])
+            out_frames.append(out_frame)
+        return np.stack(out_frames, axis=0)
 
 
     def _as_numpy_uint8_rgb(self,frames):
