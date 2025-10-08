@@ -306,6 +306,58 @@ class LipsyncPipeline(DiffusionPipeline):
             out_frames.append(out_frame)
         return np.stack(out_frames, axis=0)
 
+    def _as_numpy_uint8_rgb(frames):
+        """
+        Accepts: torch.Tensor [F,C,H,W] or [F,H,W,C], list of frames, or np.ndarray.
+        Returns: np.ndarray uint8 [F,H,W,C] in RGB (0..255).
+        """
+        import numpy as np
+        import torch
+
+        # List -> ndarray (keeps object dtype if elements are tensors; we handle below)
+        if isinstance(frames, list):
+            # Ensure each element is ndarray uint8 HWC
+            out = []
+            for f in frames:
+                if isinstance(f, torch.Tensor):
+                    f = f.detach().cpu()
+                    if f.dim() == 3 and f.shape[0] in (1, 3):   # C,H,W
+                        f = f.permute(1, 2, 0)                  # -> H,W,C
+                    # Normalize range
+                    fmin, fmax = float(f.min()), float(f.max())
+                    if fmin >= 0.0 and fmax <= 1.0:
+                        f = (f * 255.0).round()
+                    else:
+                        f = ((f / 2 + 0.5).clamp(0, 1) * 255.0).round()
+                    f = f.to(torch.uint8).numpy()
+                else:
+                    f = np.asarray(f)
+                    if f.dtype != np.uint8:
+                        f = f.astype(np.uint8)
+                out.append(f)
+            return np.stack(out, axis=0)
+
+        # torch.Tensor path
+        if isinstance(frames, torch.Tensor):
+            t = frames.detach().cpu()
+            if t.dim() == 4:
+                # If channel-first, convert to HWC
+                if t.shape[1] in (1, 3):         # [F,C,H,W]
+                    t = t.permute(0, 2, 3, 1)    # [F,H,W,C]
+            # Normalize value range to [0,255]
+            fmin, fmax = float(t.min()), float(t.max())
+            if fmin >= 0.0 and fmax <= 1.0:
+                t = (t * 255.0).round()
+            else:
+                t = ((t / 2 + 0.5).clamp(0, 1) * 255.0).round()
+            return t.to(torch.uint8).numpy()
+
+        # np.ndarray path
+        arr = np.asarray(frames)
+        if arr.dtype != np.uint8:
+            arr = arr.astype(np.uint8)
+        return arr
+
 
     @torch.no_grad()
     def __call__(
@@ -529,6 +581,9 @@ class LipsyncPipeline(DiffusionPipeline):
         if os.path.exists(temp_dir):
             shutil.rmtree(temp_dir)
         os.makedirs(temp_dir, exist_ok=True)
+
+        synced_video_frames = self._as_numpy_uint8_rgb(synced_video_frames)
+
 
         write_video(os.path.join(temp_dir, "video.mp4"), synced_video_frames, fps=video_fps)
         # write_video(video_mask_path, masked_video_frames, fps=25)
