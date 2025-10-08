@@ -413,18 +413,37 @@ class LipsyncPipeline(DiffusionPipeline):
 
                 # -------- audio embeds --------
                 if self.unet.add_audio_layer:
-                    audio_embeds = torch.stack(whisper_chunks[start:end]).to(device, dtype=weight_dtype)
+                    # Build a 2-D tensor [real_count, D] no matter what feature2chunks returns
+                    chunk_slice = whisper_chunks[start:end]
+                    if isinstance(chunk_slice, torch.Tensor):
+                        audio_embeds = chunk_slice
+                    elif hasattr(chunk_slice, "__array__"):  # numpy array
+                        audio_embeds = torch.from_numpy(np.asarray(chunk_slice))
+                    else:  # list of 1-D tensors/arrays
+                        audio_embeds = torch.stack([
+                            x if isinstance(x, torch.Tensor) else torch.from_numpy(np.asarray(x))
+                            for x in chunk_slice
+                        ])
+
+                    audio_embeds = audio_embeds.to(device, dtype=weight_dtype)
+
+                    # Ensure at least 2-D: [1, D] instead of [D]
+                    if audio_embeds.dim() == 1:
+                        audio_embeds = audio_embeds.unsqueeze(0)
+
+                    # Pad the tail batch by repeating the last real row
                     if real_count < num_frames:
                         pad_n = num_frames - real_count
-                        audio_embeds = torch.cat(
-                            [audio_embeds, audio_embeds[-1:].repeat(pad_n, 1)],
-                            dim=0
-                        )
+                        last = audio_embeds[-1:].clone()                    # shape [1, D, ...]
+                        pad = last.expand(pad_n, *last.shape[1:])           # cheap expand
+                        audio_embeds = torch.cat([audio_embeds, pad], dim=0)  # now [num_frames, D, ...]
+
                     if do_classifier_free_guidance:
                         null_audio_embeds = torch.zeros_like(audio_embeds)
-                        audio_embeds = torch.cat([null_audio_embeds, audio_embeds])
+                        audio_embeds = torch.cat([null_audio_embeds, audio_embeds], dim=0)
                 else:
                     audio_embeds = None
+
 
                 # -------- latents for this batch --------
                 latents = all_latents[:, :, i * num_frames : (i + 1) * num_frames]
