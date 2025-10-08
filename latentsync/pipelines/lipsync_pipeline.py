@@ -608,8 +608,19 @@ class LipsyncPipeline(DiffusionPipeline):
             shutil.rmtree(temp_dir)
         os.makedirs(temp_dir, exist_ok=True)
 
+        # ---- Normalize batch outputs into a single [F,C,H,W] tensor ----
+        if isinstance(synced_video_frames, list):
+            if len(synced_video_frames) == 0:
+                raise RuntimeError("No frames produced after inference.")
+            faces_tensor = torch.cat(synced_video_frames, dim=0)  # list[Tensor] -> Tensor
+        elif isinstance(synced_video_frames, torch.Tensor):
+            faces_tensor = synced_video_frames                         # already a Tensor
+        else:
+            raise TypeError(f"Unexpected type for synced_video_frames: {type(synced_video_frames)}")
+
+        # Paste faces back into full-res frames
         synced_video_frames = self.restore_video(
-            torch.cat(synced_video_frames), original_video_frames, boxes, affine_matrices
+            faces_tensor, original_video_frames, boxes, affine_matrices
         )
 
         synced_video_frames = self._as_numpy_uint8_rgb(synced_video_frames)
