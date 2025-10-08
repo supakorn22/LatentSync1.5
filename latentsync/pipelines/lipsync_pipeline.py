@@ -9,6 +9,7 @@ import subprocess
 import numpy as np
 import torch
 import torchvision
+import math
 
 from diffusers.utils import is_accelerate_available
 from packaging import version
@@ -361,25 +362,27 @@ class LipsyncPipeline(DiffusionPipeline):
         # 4. Prepare extra step kwargs.
         extra_step_kwargs = self.prepare_extra_step_kwargs(generator, eta)
 
+        # --- PATCH: tail-safe batching (no dropped tail) ---
+
         self.video_fps = video_fps
 
         if self.unet.add_audio_layer:
             whisper_feature = self.audio_encoder.audio2feat(audio_path)
             whisper_chunks = self.audio_encoder.feature2chunks(feature_array=whisper_feature, fps=video_fps)
-
-            num_inferences = min(len(faces), len(whisper_chunks)) // num_frames
+            total = min(len(faces), len(whisper_chunks))
         else:
-            num_inferences = len(faces) // num_frames
+            total = len(faces)
 
-        synced_video_frames = []
-        masked_video_frames = []
+        if total == 0:
+            raise RuntimeError("No frames available for inference (no faces detected or no audio chunks)")
 
+        num_batches = math.ceil(total / num_frames)
         num_channels_latents = self.vae.config.latent_channels
 
-        # Prepare latent variables
+        # Prepare latent variables for all (possibly padded) batches
         all_latents = self.prepare_latents(
             batch_size,
-            num_frames * num_inferences,
+            num_frames * num_batches,
             num_channels_latents,
             height,
             width,
@@ -388,26 +391,49 @@ class LipsyncPipeline(DiffusionPipeline):
             generator,
         )
 
-        
+        synced_video_frames = []
+        masked_video_frames = []
 
+        with tqdm.tqdm(total=num_batches, desc="Doing inference...", unit="batch") as pbar:
+            for i in range(num_batches):
+                start = i * num_frames
+                end   = min((i + 1) * num_frames, total)
+                real_count = end - start  # how many real frames in this batch (<= num_frames)
 
-        with tqdm.tqdm(total=num_inferences, desc="Doing inference...", unit="batch") as pbar:
-            for i in range(num_inferences):
+                # -------- faces --------
+                inference_faces = faces[start:end]  # shape: [real_count, C, H, W]
+
+                # If last batch is short, pad by repeating the final real frame
+                if real_count < num_frames:
+                    pad_n = num_frames - real_count
+                    inference_faces = torch.cat(
+                        [inference_faces, inference_faces[-1:].repeat(pad_n, 1, 1, 1)],
+                        dim=0
+                    )
+
+                # -------- audio embeds --------
                 if self.unet.add_audio_layer:
-                    audio_embeds = torch.stack(whisper_chunks[i * num_frames : (i + 1) * num_frames])
-                    audio_embeds = audio_embeds.to(device, dtype=weight_dtype)
+                    audio_embeds = torch.stack(whisper_chunks[start:end]).to(device, dtype=weight_dtype)
+                    if real_count < num_frames:
+                        pad_n = num_frames - real_count
+                        audio_embeds = torch.cat(
+                            [audio_embeds, audio_embeds[-1:].repeat(pad_n, 1)],
+                            dim=0
+                        )
                     if do_classifier_free_guidance:
                         null_audio_embeds = torch.zeros_like(audio_embeds)
                         audio_embeds = torch.cat([null_audio_embeds, audio_embeds])
                 else:
                     audio_embeds = None
-                
-                inference_faces = faces[i * num_frames : (i + 1) * num_frames]
+
+                # -------- latents for this batch --------
                 latents = all_latents[:, :, i * num_frames : (i + 1) * num_frames]
+
+                # -------- masks & images --------
                 pixel_values, masked_pixel_values, masks = self.image_processor.prepare_masks_and_masked_images(
                     inference_faces, affine_transform=False
                 )
-        
+
                 # 7. Prepare mask latent variables
                 mask_latents, masked_image_latents = self.prepare_mask_latents(
                     masks,
@@ -419,7 +445,7 @@ class LipsyncPipeline(DiffusionPipeline):
                     generator,
                     do_classifier_free_guidance,
                 )
-        
+
                 # 8. Prepare image latents
                 image_latents = self.prepare_image_latents(
                     pixel_values,
@@ -428,50 +454,48 @@ class LipsyncPipeline(DiffusionPipeline):
                     generator,
                     do_classifier_free_guidance,
                 )
-        
+
                 # 9. Denoising loop
                 num_warmup_steps = len(timesteps) - num_inference_steps * self.scheduler.order
                 with self.progress_bar(total=num_inference_steps) as progress_bar:
                     for j, t in enumerate(timesteps):
-                        # expand the latents if we are doing classifier free guidance
                         latent_model_input = torch.cat([latents] * 2) if do_classifier_free_guidance else latents
-        
-                        # concat latents, mask, masked_image_latents in the channel dimension
                         latent_model_input = self.scheduler.scale_model_input(latent_model_input, t)
                         latent_model_input = torch.cat(
-                            [latent_model_input, mask_latents, masked_image_latents, image_latents], dim=1
+                            [latent_model_input, mask_latents, masked_image_latents, image_latents],
+                            dim=1
                         )
-        
-                        # predict the noise residual
+
                         noise_pred = self.unet(latent_model_input, t, encoder_hidden_states=audio_embeds).sample
-        
-                        # perform guidance
+
                         if do_classifier_free_guidance:
                             noise_pred_uncond, noise_pred_audio = noise_pred.chunk(2)
                             noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_audio - noise_pred_uncond)
-        
-                        # compute the previous noisy sample x_t -> x_t-1
+
                         latents = self.scheduler.step(noise_pred, t, latents, **extra_step_kwargs).prev_sample
-        
-                        # call the callback, if provided
+
                         if j == len(timesteps) - 1 or ((j + 1) > num_warmup_steps and (j + 1) % self.scheduler.order == 0):
                             progress_bar.update()
                             if callback is not None and j % callback_steps == 0:
                                 callback(j, t, latents)
-        
+
                 # Recover the pixel values
                 decoded_latents = self.decode_latents(latents)
                 decoded_latents = self.paste_surrounding_pixels_back(
                     decoded_latents, pixel_values, 1 - masks, device, weight_dtype
                 )
+
+                # Drop any padded frames from this batch (keep only real_count)
+                decoded_latents = decoded_latents[:real_count]
+
                 synced_video_frames.append(decoded_latents)
-        
+
                 pbar.update(1)  # Update the overall inference progress bar
 
+        # Concatenate all batches (no tail loss now)
+        synced_video_frames = torch.cat(synced_video_frames, dim=0)
+        # --- END PATCH ---
 
-        synced_video_frames = self.restore_video(
-            torch.cat(synced_video_frames), original_video_frames, boxes, affine_matrices
-        )
         # masked_video_frames = self.restore_video(
         #     torch.cat(masked_video_frames), original_video_frames, boxes, affine_matrices
         # )
