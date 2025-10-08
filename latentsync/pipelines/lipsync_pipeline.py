@@ -306,7 +306,7 @@ class LipsyncPipeline(DiffusionPipeline):
             out_frames.append(out_frame)
         return np.stack(out_frames, axis=0)
 
-    def _as_numpy_uint8_rgb(frames):
+    def _as_numpy_uint8_rgb(self,frames):
         """
         Accepts: torch.Tensor [F,C,H,W] or [F,H,W,C], list of frames, or np.ndarray.
         Returns: np.ndarray uint8 [F,H,W,C] in RGB (0..255).
